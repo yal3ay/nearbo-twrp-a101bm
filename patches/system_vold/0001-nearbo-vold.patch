@@ -1,0 +1,734 @@
+Subject: [PATCH] Nearbo Recovery: vold changes on top of TeamWin android-14.1
+
+Base: TeamWin/android_system_vold android-14.1 @ 8e2fb25
+Decryption fixes used by Nearbo Recovery (A101BM, lilac, xz2c).
+
+diff --git a/Decrypt.cpp b/Decrypt.cpp
+index 0a5afb0..122082a 100755
+--- a/Decrypt.cpp
++++ b/Decrypt.cpp
+@@ -101,78 +101,70 @@ inline std::string hidlVec2String(const ::keystore::hidl_vec<uint8_t>& value) {
+     return std::string(reinterpret_cast<const std::string::value_type*>(&value[0]), value.size());
+ }
+ 
+-static bool lookup_ref_key_internal(std::map<userid_t, UserPolicies> key_map, const uint8_t* policy, userid_t* user_id) {
+-#ifdef USE_FSCRYPT_POLICY_V1
+-	char policy_string_hex[FS_KEY_DESCRIPTOR_SIZE_HEX];
+-	char key_map_hex[FS_KEY_DESCRIPTOR_SIZE_HEX];
+-	bytes_to_hex(policy, FS_KEY_DESCRIPTOR_SIZE, policy_string_hex);
+-#else
+-	char policy_string_hex[FSCRYPT_KEY_IDENTIFIER_HEX_SIZE];
+-	char key_map_hex[FSCRYPT_KEY_IDENTIFIER_HEX_SIZE];
+-	bytes_to_hex(policy, FSCRYPT_KEY_IDENTIFIER_SIZE, policy_string_hex);
+-#endif
++static bool ref_matches(const std::string& ref, const uint8_t* descriptor, size_t size) {
++    return ref.size() == size && memcmp(ref.data(), descriptor, size) == 0;
++}
+ 
+-    for (std::map<userid_t, UserPolicies>::iterator it=key_map.begin(); it!=key_map.end(); ++it) {
+-#ifdef USE_FSCRYPT_POLICY_V1
+-		bytes_to_hex(reinterpret_cast<const uint8_t*>(&it->second.internal.key_raw_ref[0]), FS_KEY_DESCRIPTOR_SIZE, key_map_hex);
+-#else
+-		bytes_to_hex(reinterpret_cast<const uint8_t*>(&it->second.internal.key_raw_ref[0]), FSCRYPT_KEY_IDENTIFIER_SIZE, key_map_hex);
+-#endif
+-		std::string key_map_hex_string = std::string(key_map_hex);
+-		if (key_map_hex_string == policy_string_hex) {
+-            *user_id = it->first;
++static bool lookup_ref_key_internal(const std::map<userid_t, UserPolicies>& key_map,
++                                    const uint8_t* descriptor, size_t size,
++                                    bool volume, userid_t* user_id) {
++    const auto uuid = volume ? fscrypt_get_adopted_uuid_readonly() : std::string();
++    if (volume && uuid.empty()) return false;
++    for (const auto& entry : key_map) {
++        if (!volume && ref_matches(entry.second.internal.key_raw_ref, descriptor, size)) {
++            *user_id = entry.first;
+             return true;
+         }
++        if (volume && entry.first == 0) {
++            const auto it = entry.second.adoptable.find(uuid);
++            if (it != entry.second.adoptable.end() && ref_matches(it->second.key_raw_ref, descriptor, size)) {
++                *user_id = entry.first;
++                return true;
++            }
++        }
+     }
+     return false;
+ }
+ 
+ #ifdef USE_FSCRYPT_POLICY_V1
+ extern "C" bool lookup_ref_key(fscrypt_policy_v1* fep, uint8_t* policy_type) {
++    const uint8_t* descriptor = fep->master_key_descriptor;
++    const size_t size = FS_KEY_DESCRIPTOR_SIZE;
+ #else
+ extern "C" bool lookup_ref_key(fscrypt_policy_v2* fep, uint8_t* policy_type) {
++    const uint8_t* descriptor = fep->master_key_identifier;
++    const size_t size = FSCRYPT_KEY_IDENTIFIER_SIZE;
+ #endif
+-	userid_t user_id = 0;
+-	std::string policy_type_string;
+-
+-#ifdef USE_FSCRYPT_POLICY_V1
+-	char policy_hex[FS_KEY_DESCRIPTOR_SIZE_HEX];
+-	bytes_to_hex(fep->master_key_descriptor, FS_KEY_DESCRIPTOR_SIZE, policy_hex);
+-	if (std::strncmp((const char*)fep->master_key_descriptor, de_key_raw_ref.c_str(), FS_KEY_DESCRIPTOR_SIZE) == 0) {
+-		policy_type_string = SYSTEM_DE_FSCRYPT_POLICY;
+-		memcpy(policy_type, policy_type_string.data(), policy_type_string.size());
+-		return true;
+-	}
+-    if (!lookup_ref_key_internal(s_de_policies, fep->master_key_descriptor, &user_id)) {
+-        if (!lookup_ref_key_internal(s_ce_policies, fep->master_key_descriptor, &user_id)) {
+-            return false;
+-		} else {
+-			policy_type_string = USER_CE_FSCRYPT_POLICY + std::to_string(user_id);
+-		}
+-    } else {
+-			policy_type_string = USER_DE_FSCRYPT_POLICY + std::to_string(user_id);
+-	}
+-#else
+-	char policy_hex[FSCRYPT_KEY_IDENTIFIER_HEX_SIZE];
+-	bytes_to_hex(fep->master_key_identifier, FSCRYPT_KEY_IDENTIFIER_SIZE, policy_hex);
+-	if (std::strncmp((const char*)fep->master_key_identifier, de_key_raw_ref.c_str(), FSCRYPT_KEY_IDENTIFIER_SIZE) == 0) {
+-		policy_type_string = SYSTEM_DE_FSCRYPT_POLICY;
+-		memcpy(policy_type, policy_type_string.data(), policy_type_string.size());
+-		return true;
+-	}
+-    if (!lookup_ref_key_internal(s_de_policies, fep->master_key_identifier, &user_id)) {
+-        if (!lookup_ref_key_internal(s_ce_policies, fep->master_key_identifier, &user_id)) {
+-            return false;
+-		} else {
+-			policy_type_string = USER_CE_FSCRYPT_POLICY + std::to_string(user_id);
+-		}
++    // Run in the actual lookup owner, including a libtar-local libvold copy.
++    // Cache only success; failure may precede PIN/volume unlock.
++    static bool registered = false;
++    if (!registered) {
++        if (!fscrypt_register_backup_refs_readonly(&de_key_raw_ref, &s_de_policies, &s_ce_policies)) return false;
++        registered = true;
++    }
++    userid_t user_id = 0;
++    std::string tag;
++    const char* type;
++    if (ref_matches(de_key_raw_ref, descriptor, size)) {
++        tag = SYSTEM_DE_FSCRYPT_POLICY; type = "system-DE";
++    } else if (lookup_ref_key_internal(s_de_policies, descriptor, size, false, &user_id)) {
++        tag = USER_DE_FSCRYPT_POLICY + std::to_string(user_id); type = "user-DE";
++    } else if (lookup_ref_key_internal(s_ce_policies, descriptor, size, false, &user_id)) {
++        tag = USER_CE_FSCRYPT_POLICY + std::to_string(user_id); type = "user-CE";
++    } else if (lookup_ref_key_internal(s_de_policies, descriptor, size, true, &user_id)) {
++        tag = std::string(FSCRYPT_V1) + "VD" + std::to_string(user_id); type = "volume-DE";
++    } else if (lookup_ref_key_internal(s_ce_policies, descriptor, size, true, &user_id)) {
++        tag = std::string(FSCRYPT_V1) + "VC" + std::to_string(user_id); type = "volume-CE";
+     } else {
+-			policy_type_string = USER_DE_FSCRYPT_POLICY + std::to_string(user_id);
+-	}
+-#endif
+-
+-	memcpy(policy_type, policy_type_string.data(), policy_type_string.size());
+-	printf("storing policy type: %s\n", policy_type);
++        return false;
++    }
++    // Caller supplies a descriptor-sized buffer. Reserve the terminating NUL.
++    if (tag.size() >= size) return false;
++    memset(policy_type, 0, size);
++    memcpy(policy_type, tag.data(), tag.size());
++    char hex[2 * FSCRYPT_KEY_IDENTIFIER_SIZE + 1] = {};
++    bytes_to_hex(descriptor, size, hex);
++    printf("ref-map: lookup %s %.8s tag=%s\n", type, hex, tag.c_str());
+     return true;
+ }
+ 
+diff --git a/FsCrypt.cpp b/FsCrypt.cpp
+index 71bdbe3..a30acfc 100644
+--- a/FsCrypt.cpp
++++ b/FsCrypt.cpp
+@@ -34,7 +34,11 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <limits.h>
++#include <keyutils.h>
+ #include <sys/mount.h>
++#include <sys/ioctl.h>
++#include <sys/statvfs.h>
++#include <linux/fscrypt.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+@@ -114,6 +118,24 @@ EncryptionPolicy s_device_policy;
+ std::map<userid_t, UserPolicies> s_ce_policies;
+ std::map<userid_t, UserPolicies> s_de_policies;
+ 
++// Published only after existing user-0 volume keys and policies pass.
++static std::string s_adopted_uuid;
++
++__attribute__((noinline)) std::string fscrypt_get_adopted_uuid_readonly() {
++    return s_adopted_uuid;
++}
++
++bool fscrypt_is_known_adopted_volume_readonly(const std::string& uuid) {
++    // Validate before constructing any path (ASCII only; no slash or dot).
++    if (uuid.size() != 36 || uuid.find_first_not_of("0123456789abcdef-") != std::string::npos)
++        return false;
++    struct stat st = {};
++    const auto system_dir = systemwide_volume_key_dir + "/" + uuid;
++    const auto user_dir = std::string(DATA_MNT_POINT) + "/misc_de/0/vold/volume_keys/" + uuid + "/default";
++    return (stat(system_dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) ||
++           (stat(user_dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
++}
++
+ std::string de_key_raw_ref;
+ bool retry = true;
+ 
+@@ -755,6 +777,184 @@ static bool read_or_create_volkey(const std::string& misc_path, const std::strin
+     return true;
+ }
+ 
++// Read the policy that is already on disk, rather than guessing recovery
++// properties or setting a policy. This target only supports legacy v1 keys.
++static bool read_volume_policy_readonly(const std::string& directory, EncryptionPolicy* policy) {
++    android::base::unique_fd fd(open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
++    struct fscrypt_policy_v1 existing = {};
++    if (fd == -1 || ioctl(fd, FS_IOC_GET_ENCRYPTION_POLICY, &existing) != 0) {
++        PLOG(ERROR) << "adopted-ro: cannot read existing policy " << directory;
++        return false;
++    }
++    if (existing.version != FSCRYPT_POLICY_V1) {
++        LOG(ERROR) << "adopted-ro: only v1 policies are supported";
++        return false;
++    }
++    policy->options.version = 1;
++    policy->options.contents_mode = existing.contents_encryption_mode;
++    policy->options.filenames_mode = existing.filenames_encryption_mode;
++    policy->options.flags = existing.flags;
++    policy->options.use_hw_wrapped_key = false;
++    policy->options.dusize_4k = false;
++    policy->key_raw_ref.assign(reinterpret_cast<const char*>(existing.master_key_descriptor),
++                               sizeof(existing.master_key_descriptor));
++    return true;
++}
++
++// This is intentionally independent of key retrieval/installation and storage
++// preparation. libvold is linked into both recovery and libtar; reconstruct the
++// map in the calling image from existing disk metadata and inherited keyring.
++[[maybe_unused]] static std::string backup_ref_hex(const std::string& ref) {
++    std::string hex;
++    android::fscrypt::BytesToHex(ref, &hex);
++    return hex;
++}
++
++bool fscrypt_register_backup_refs_readonly(
++        std::string* system_ref_map, std::map<userid_t, UserPolicies>* de_map,
++        std::map<userid_t, UserPolicies>* ce_map) {
++#ifndef USE_FSCRYPT_POLICY_V1
++    return false;  // This device's kernel and read-only reader support v1 only.
++#else
++    const auto uuid = fscrypt_get_adopted_uuid_readonly();
++    if (uuid.empty()) return false;
++    const auto volume = BuildDataPath(uuid);
++    struct statvfs data_stat = {}, volume_stat = {};
++    if (statvfs(DATA_MNT_POINT, &data_stat) != 0 || !(data_stat.f_flag & ST_NOATIME) ||
++        statvfs(volume.c_str(), &volume_stat) != 0 || !(volume_stat.f_flag & ST_RDONLY) ||
++        !(volume_stat.f_flag & ST_NOATIME)) {
++        LOG(ERROR) << "ref-map: require noatime data and mounted readonly volume";
++        return false;
++    }
++    std::string system_ref;
++    EncryptionPolicy user_de, user_ce, volume_de, volume_ce;
++    if (!android::base::ReadFileToString(std::string(DATA_MNT_POINT) + fscrypt_key_ref,
++                                       &system_ref) ||
++        system_ref.size() != FSCRYPT_KEY_DESCRIPTOR_SIZE ||
++        !read_volume_policy_readonly("/data/user_de/0", &user_de) ||
++        !read_volume_policy_readonly("/data/data", &user_ce) ||
++        !read_volume_policy_readonly(volume + "/user_de/0", &volume_de) ||
++        !read_volume_policy_readonly(volume + "/user/0", &volume_ce)) {
++        LOG(ERROR) << "ref-map: missing existing reference or policy";
++        return false;
++    }
++    // Search the same user-session keyring as installKeyLegacy; never create it.
++    const auto ring = keyctl_search(KEY_SPEC_USER_SESSION_KEYRING, "keyring", "fscrypt", 0);
++    if (ring == -1) { PLOG(ERROR) << "ref-map: no existing fscrypt keyring"; return false; }
++    const std::pair<const char*, std::string> refs[] = {
++        {"system-DE", system_ref}, {"user-DE", user_de.key_raw_ref},
++        {"user-CE", user_ce.key_raw_ref}, {"volume-DE", volume_de.key_raw_ref},
++        {"volume-CE", volume_ce.key_raw_ref},
++    };
++    for (const auto& ref : refs) {
++        if (ref.second.size() != FSCRYPT_KEY_DESCRIPTOR_SIZE) return false;
++        const auto hex = backup_ref_hex(ref.second);
++        const auto name = "fscrypt:" + hex;
++        if (keyctl_search(ring, "logon", name.c_str(), 0) == -1) {
++            PLOG(ERROR) << "ref-map: installed key missing " << ref.first << " " << hex.substr(0, 8);
++            return false;
++        }
++    }
++    // Reject disagreement with a populated map; never silently replace a key.
++    if (!(*system_ref_map).empty() && (*system_ref_map) != system_ref) {
++        LOG(ERROR) << "ref-map: system reference disagrees with installed map";
++        return false;
++    }
++    for (const auto& entry : {std::make_pair(&(*de_map), &user_de),
++                              std::make_pair(&(*ce_map), &user_ce)}) {
++        const auto it = entry.first->find(0);
++        if (it != entry.first->end() && it->second.internal.key_raw_ref != entry.second->key_raw_ref) {
++            LOG(ERROR) << "ref-map: user policy disagrees with installed map";
++            return false;
++        }
++    }
++    for (const auto& entry : {std::make_pair(&(*de_map), &volume_de),
++                              std::make_pair(&(*ce_map), &volume_ce)}) {
++        const auto it = entry.first->find(0);
++        if (it == entry.first->end()) continue;
++        const auto existing = it->second.adoptable.find(uuid);
++        if (existing != it->second.adoptable.end() &&
++            existing->second.key_raw_ref != entry.second->key_raw_ref) {
++            LOG(ERROR) << "ref-map: volume policy disagrees with installed map";
++            return false;
++        }
++    }
++    (*system_ref_map) = system_ref;
++    if ((*de_map).count(0) == 0) (*de_map)[0].internal = user_de;
++    if ((*ce_map).count(0) == 0) (*ce_map)[0].internal = user_ce;
++    (*de_map)[0].adoptable[uuid] = volume_de;
++    (*ce_map)[0].adoptable[uuid] = volume_ce;
++    for (const auto& ref : refs)
++        printf("ref-map: %s %.8s\n", ref.first, backup_ref_hex(ref.second).c_str());
++    return true;
++#endif
++}
++
++bool fscrypt_install_volume_keys_readonly(const std::string& volume_uuid, userid_t user_id) {
++    if (user_id != 0 || !fscrypt_is_known_adopted_volume_readonly(volume_uuid)) return false;
++    if (!s_adopted_uuid.empty() && s_adopted_uuid != volume_uuid) return false;
++    auto de = s_de_policies.find(user_id);
++    auto ce = s_ce_policies.find(user_id);
++    if (de == s_de_policies.end() || ce == s_ce_policies.end()) {
++        LOG(INFO) << "adopted-ro: waiting for installed user CE/DE keys (enter PIN)";
++        return false;
++    }
++    struct statvfs data_stat = {}, volume_stat = {};
++    const auto mountpoint = BuildDataPath(volume_uuid);
++    if (statvfs(DATA_MNT_POINT, &data_stat) != 0 || !(data_stat.f_flag & ST_NOATIME) ||
++        statvfs(mountpoint.c_str(), &volume_stat) != 0 || !(volume_stat.f_flag & ST_RDONLY)) {
++        LOG(ERROR) << "adopted-ro: require /data noatime and readonly volume";
++        return false;
++    }
++    const auto sec_path = volume_secdiscardable_path(volume_uuid);
++    std::string sec_hash;
++    if (!android::vold::pathExists(sec_path) ||
++        !android::vold::readSecdiscardable(sec_path, &sec_hash) || sec_hash.empty()) {
++        LOG(ERROR) << "adopted-ro: missing volume secdiscardable";
++        return false;
++    }
++    const android::vold::KeyAuthentication auth(sec_hash);
++    EncryptionPolicy de_disk, ce_disk, installed;
++    if (!read_volume_policy_readonly(mountpoint + "/user_de/0", &de_disk) ||
++        !read_volume_policy_readonly(mountpoint + "/user/0", &ce_disk)) return false;
++    KeyBuffer de_key, ce_key;
++    if (!android::vold::retrieveKeyReadOnly(
++                volkey_path(android::vold::BuildDataMiscDePath("", user_id), volume_uuid), auth,
++                &de_key) ||
++        !android::vold::retrieveKeyReadOnly(
++                volkey_path(android::vold::BuildDataMiscCePath("", user_id), volume_uuid), auth,
++                &ce_key)) return false;
++    if (de_key.size() != FSCRYPT_MAX_KEY_SIZE || ce_key.size() != FSCRYPT_MAX_KEY_SIZE) {
++        LOG(ERROR) << "adopted-ro: unexpected existing volume key size";
++        return false;
++    }
++    if (!install_storage_key(mountpoint, de_disk.options, de_key, &installed) ||
++        installed != de_disk) {
++        LOG(ERROR) << "adopted-ro: DE key/policy mismatch";
++        return false;
++    }
++    if (!install_storage_key(mountpoint, ce_disk.options, ce_key, &installed) ||
++        installed != ce_disk) {
++        LOG(ERROR) << "adopted-ro: CE key/policy mismatch";
++        return false;
++    }
++    // The normal prepare flow gives these directories the corresponding
++    // per-volume user policy. Validate all of them without modifying them.
++    for (const auto* subdir : {"misc_de/0", "misc_ce/0", "media/0"}) {
++        EncryptionPolicy disk;
++        const auto& expected = std::string(subdir) == "misc_de/0" ? de_disk : ce_disk;
++        if (!read_volume_policy_readonly(mountpoint + "/" + subdir, &disk) || disk != expected) {
++            LOG(ERROR) << "adopted-ro: existing directory policy mismatch " << subdir;
++            return false;
++        }
++    }
++    de->second.adoptable[volume_uuid] = de_disk;
++    ce->second.adoptable[volume_uuid] = ce_disk;
++    s_adopted_uuid = volume_uuid;
++    LOG(INFO) << "adopted-ro: existing volume CE/DE keys installed; policies verified";
++    return true;
++}
++
+ static bool destroy_volkey(const std::string& misc_path, const std::string& volume_uuid) {
+     auto path = volkey_path(misc_path, volume_uuid);
+     if (!android::vold::pathExists(path)) return true;
+diff --git a/FsCrypt.h b/FsCrypt.h
+index 23a7396..7f5f2a6 100644
+--- a/FsCrypt.h
++++ b/FsCrypt.h
+@@ -35,6 +35,19 @@ std::vector<int> fscrypt_get_unlocked_users();
+ bool fscrypt_unlock_ce_storage(userid_t user_id, const std::string& secret);
+ bool fscrypt_lock_ce_storage(userid_t user_id);
+ 
++// Rebuild backup ref maps from existing policies and installed keys only.
++bool fscrypt_register_backup_refs_readonly(
++        std::string* system_ref_map, std::map<userid_t, UserPolicies>* de_map,
++        std::map<userid_t, UserPolicies>* ce_map);
++
++// One runtime volume identity shared through these externally visible functions.
++// Empty until read-only key installation succeeds. Never infer it from a map.
++__attribute__((noinline)) std::string fscrypt_get_adopted_uuid_readonly();
++bool fscrypt_is_known_adopted_volume_readonly(const std::string& volume_uuid);
++
++// Read and install existing adoptable CE/DE keys; never prepare storage.
++bool fscrypt_install_volume_keys_readonly(const std::string& volume_uuid, userid_t user_id);
++
+ bool fscrypt_prepare_user_storage(const std::string& volume_uuid, userid_t user_id, int flags);
+ bool fscrypt_destroy_user_storage(const std::string& volume_uuid, userid_t user_id, int flags);
+ 
+diff --git a/KeyStorage.cpp b/KeyStorage.cpp
+index a186c04..bb63368 100644
+--- a/KeyStorage.cpp
++++ b/KeyStorage.cpp
+@@ -639,6 +639,57 @@ bool retrieveKey(const std::string& dir, const KeyAuthentication& auth, KeyBuffe
+     return true;
+ }
+ 
++// Deliberately bypass BeginKeystoreOp(): its recovery implementation writes
++// upgraded blobs to /tmp. Domain::BLOB operations return upgrades in memory.
++static bool decryptWithKeystoreKeyReadOnly(Keystore& keystore, const std::string& dir,
++                                          const km::AuthorizationSet& keyParams,
++                                          const std::string& ciphertext, KeyBuffer* message) {
++    if (ciphertext.size() < GCM_NONCE_BYTES + GCM_MAC_BYTES) return false;
++    std::string blob;
++    if (!readFileToString(dir + "/" + kFn_keymaster_key_blob, &blob)) return false;
++    const auto nonce = ciphertext.substr(0, GCM_NONCE_BYTES);
++    auto params = km::AuthorizationSetBuilder()
++                          .Authorization(km::TAG_NONCE, nonce)
++                          .Authorization(km::TAG_PURPOSE, km::KeyPurpose::DECRYPT);
++    km::AuthorizationSet inParams(keyParams);
++    inParams.append(params.begin(), params.end());
++    auto operation = keystore.begin(blob, inParams, nullptr);
++    if (!operation) return false;
++    auto body_and_mac = ciphertext.substr(GCM_NONCE_BYTES);
++    if (!operation.updateCompletely(body_and_mac, message)) return false;
++    return operation.finish(nullptr);
++}
++
++bool retrieveKeyReadOnly(const std::string& dir, const KeyAuthentication& auth, KeyBuffer* key) {
++    LOG(INFO) << "adopted-ro: retrieving existing key";
++    std::string version;
++    if (!readFileToString(dir + "/" + kFn_version, &version)) return false;
++    if (version != kCurrentVersion) {
++        LOG(ERROR) << "Version mismatch, expected " << kCurrentVersion << " got " << version;
++        return false;
++    }
++    std::string secdiscardable_hash;
++    if (!readSecdiscardable(dir + "/" + kFn_secdiscardable, &secdiscardable_hash)) return false;
++    std::string appId = generateAppId(auth, secdiscardable_hash);
++    std::string encryptedMessage;
++    if (!readFileToString(dir + "/" + kFn_encrypted_key, &encryptedMessage)) return false;
++    if (auth.usesKeystore()) {
++        Keystore keystore;
++        if (!keystore) return false;
++        km::AuthorizationSet keyParams = beginParams(appId);
++        if (!decryptWithKeystoreKeyReadOnly(keystore, dir, keyParams, encryptedMessage, key)) {
++            LOG(ERROR) << "decryptWithKeystoreKey failed";
++            return false;
++        }
++    } else {
++        if (!decryptWithoutKeystore(appId, encryptedMessage, key)) {
++            LOG(ERROR) << "decryptWithoutKeystore failed";
++            return false;
++        }
++    }
++    return true;
++}
++
+ static bool DeleteKeystoreKey(const std::string& blob_file) {
+     std::string blob;
+     if (!readFileToString(blob_file, &blob)) return false;
+diff --git a/KeyStorage.h b/KeyStorage.h
+index 83508bf..5ded4ff 100644
+--- a/KeyStorage.h
++++ b/KeyStorage.h
+@@ -61,6 +61,9 @@ bool storeKeyAtomically(const std::string& key_path, const std::string& tmp_path
+ // Keymaster key is upgraded.  
+ bool retrieveKey(const std::string& dir, const KeyAuthentication& auth, KeyBuffer* key);
+ 
++// Existing key only; no temporary files, upgrades on disk, or key generation.
++bool retrieveKeyReadOnly(const std::string& dir, const KeyAuthentication& auth, KeyBuffer* key);
++
+ // Securely destroy the key stored in the named directory and delete the directory.
+ bool destroyKey(const std::string& dir);
+ 
+diff --git a/KeyUtil.cpp b/KeyUtil.cpp
+index 5a3ed0b..64a41cd 100644
+--- a/KeyUtil.cpp
++++ b/KeyUtil.cpp
+@@ -21,13 +21,16 @@
+ #include <string>
+ #include <thread>
+ 
++#include <errno.h>
+ #include <fcntl.h>
++#include <keyutils.h>
+ #include <linux/fscrypt.h>
+ #include <openssl/sha.h>
+ #include <sys/ioctl.h>
+ 
+ #include <android-base/file.h>
+ #include <android-base/logging.h>
++#include <android-base/unique_fd.h>
+ 
+ #include "KeyStorage.h"
+ #include "Utils.h"
+@@ -128,6 +131,85 @@ static bool buildKeySpecifier(fscrypt_key_specifier* spec, const EncryptionPolic
+     }
+ }
+ 
++// XZ1C: kernel 4.4 (lilac) has no FS_IOC_ADD_ENCRYPTION_KEY. TWRP 14.1 vold dropped the
++// session-keyring fallback, so restore it (from AOSP vold <= 13). Recovery init has no
++// "fscrypt" session keyring (install_keyring is gone), so create it in the user-session
++// keyring, which every root process without its own session keyring searches.
++bool isFsKeyringSupported(void) {
++    static bool supported = [] {
++        android::base::unique_fd fd(open("/data", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
++        errno = 0;
++        (void)ioctl(fd, FS_IOC_ADD_ENCRYPTION_KEY, nullptr);
++        if (errno == ENOTTY) {
++            LOG(INFO) << "Kernel lacks FS_IOC_ADD_ENCRYPTION_KEY, using legacy session keyring";
++            return false;
++        }
++        return true;
++    }();
++    return supported;
++}
++
++static char const* const NAME_PREFIXES[] = {"ext4", "f2fs", "fscrypt", nullptr};
++
++static std::string legacyKeyRefString(const std::string& raw_ref) {
++    std::ostringstream o;
++    for (unsigned char i : raw_ref) o << std::hex << std::setw(2) << std::setfill('0') << (int)i;
++    return o.str();
++}
++
++static bool fscryptKeyring(key_serial_t* device_keyring) {
++    *device_keyring = keyctl_search(KEY_SPEC_USER_SESSION_KEYRING, "keyring", "fscrypt", 0);
++    if (*device_keyring == -1) {
++        *device_keyring = add_key("keyring", "fscrypt", nullptr, 0, KEY_SPEC_USER_SESSION_KEYRING);
++        if (*device_keyring == -1) {
++            PLOG(ERROR) << "Unable to create fscrypt keyring";
++            return false;
++        }
++        LOG(INFO) << "Created fscrypt keyring " << *device_keyring;
++    }
++    return true;
++}
++
++static bool installKeyLegacy(const KeyBuffer& key, const std::string& raw_ref) {
++    if (key.size() != FSCRYPT_MAX_KEY_SIZE) {
++        LOG(ERROR) << "Wrong size key " << key.size();
++        return false;
++    }
++    key_serial_t device_keyring;
++    if (!fscryptKeyring(&device_keyring)) return false;
++    KeyBuffer fsKeyBuffer(sizeof(fscrypt_key));
++    fscrypt_key& fs_key = *reinterpret_cast<fscrypt_key*>(fsKeyBuffer.data());
++    memset(&fs_key, 0, sizeof(fs_key));
++    memcpy(fs_key.raw, key.data(), key.size());
++    fs_key.size = key.size();
++    for (char const* const* prefix = NAME_PREFIXES; *prefix != nullptr; prefix++) {
++        std::string name = std::string(*prefix) + ":" + legacyKeyRefString(raw_ref);
++        key_serial_t key_id =
++                add_key("logon", name.c_str(), (void*)&fs_key, sizeof(fs_key), device_keyring);
++        if (key_id == -1) {
++            PLOG(ERROR) << "Failed to insert key into keyring " << device_keyring;
++            return false;
++        }
++        LOG(INFO) << "Added key " << key_id << " (" << name << ") to keyring " << device_keyring;
++    }
++    return true;
++}
++
++static bool evictKeyLegacy(const std::string& raw_ref) {
++    key_serial_t device_keyring;
++    if (!fscryptKeyring(&device_keyring)) return false;
++    bool success = true;
++    for (char const* const* prefix = NAME_PREFIXES; *prefix != nullptr; prefix++) {
++        std::string name = std::string(*prefix) + ":" + legacyKeyRefString(raw_ref);
++        auto key_serial = keyctl_search(device_keyring, "logon", name.c_str(), 0);
++        if (key_serial == -1 || keyctl_unlink(key_serial, device_keyring) != 0) {
++            PLOG(ERROR) << "Failed to evict legacy key " << name;
++            success = false;
++        }
++    }
++    return success;
++}
++
+ bool installKey(const std::string& mountpoint, const EncryptionOptions& options,
+                 const KeyBuffer& key, EncryptionPolicy* policy) {
+     const std::lock_guard<std::mutex> lock(fscrypt_keyring_mutex);
+@@ -151,6 +233,9 @@ bool installKey(const std::string& mountpoint, const EncryptionOptions& options,
+             } else {
+                 policy->key_raw_ref = generateKeyRef((const uint8_t*)key.data(), key.size());
+             }
++            if (!isFsKeyringSupported()) {
++                return installKeyLegacy(key, policy->key_raw_ref);
++            }
+             if (!buildKeySpecifier(&arg->key_spec, *policy)) {
+                 return false;
+             }
+@@ -255,6 +340,10 @@ static void waitForBusyFiles(const struct fscrypt_key_specifier key_spec, const
+ bool evictKey(const std::string& mountpoint, const EncryptionPolicy& policy) {
+     const std::lock_guard<std::mutex> lock(fscrypt_keyring_mutex);
+ 
++    if (policy.options.version == 1 && !isFsKeyringSupported()) {
++        return evictKeyLegacy(policy.key_raw_ref);
++    }
++
+     android::base::unique_fd fd(open(mountpoint.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+     if (fd == -1) {
+         PLOG(ERROR) << "Failed to open " << mountpoint << " to evict key";
+diff --git a/KeyUtil.h b/KeyUtil.h
+index cc1a1f9..d17d188 100644
+--- a/KeyUtil.h
++++ b/KeyUtil.h
+@@ -48,6 +48,9 @@ const KeyGeneration neverGen();
+ //
+ // Returns %true on success, %false on failure.  On success also sets *policy
+ // to the EncryptionPolicy used to refer to this key.
++// XZ1C: false on kernels without FS_IOC_ADD_ENCRYPTION_KEY (legacy session keyring)
++bool isFsKeyringSupported(void);
++
+ bool installKey(const std::string& mountpoint, const android::fscrypt::EncryptionOptions& options,
+                 const KeyBuffer& key, android::fscrypt::EncryptionPolicy* policy);
+ 
+diff --git a/cryptfs.cpp b/cryptfs.cpp
+index be8ba3c..7310cce 100644
+--- a/cryptfs.cpp
++++ b/cryptfs.cpp
+@@ -102,7 +102,14 @@ static void convert_key_to_hex_ascii(const KeyBuffer& key, char* key_ascii) {
+  */
+ int cryptfs_setup_ext_volume(const char* label, const char* real_blkdev, const KeyBuffer& key,
+                              std::string* out_crypto_blkdev) {
++    // Recovery-only namespace: these mappings must never accept writes.
++    const bool readonly = strncmp(label, "twrp-adopted-ro-", 16) == 0;
+     auto crypto_type = get_crypto_type();
++    if (readonly && (strcmp(crypto_type.get_kernel_name(), "aes-cbc-essiv:sha256") != 0 ||
++                     android::base::GetUintProperty<unsigned int>("ro.crypto.fde_sector_size", 512) != 512)) {
++        SLOGE("adopted-ro: unsupported dm-crypt configuration");
++        return -1;
++    }
+     if (key.size() != crypto_type.get_keysize()) {
+         SLOGE("Raw keysize %zu does not match crypt keysize %zu", key.size(),
+               crypto_type.get_keysize());
+@@ -140,9 +147,9 @@ int cryptfs_setup_ext_volume(const char* label, const char* real_blkdev, const K
+ 
+     auto target = std::make_unique<DmTargetCrypt>(0, nr_sec, crypto_type.get_kernel_name(),
+                                                   key_ascii, 0, real_blkdev, 0);
+-    target->AllowDiscards();
++    if (!readonly) target->AllowDiscards();
+ 
+-    if (IsFbeEnabled() &&
++    if (!readonly && IsFbeEnabled() &&
+         android::base::GetBoolProperty("ro.crypto.allow_encrypt_override", false)) {
+         target->AllowEncryptOverride();
+     }
+@@ -156,17 +163,22 @@ int cryptfs_setup_ext_volume(const char* label, const char* real_blkdev, const K
+     }
+ 
+     DmTable table;
+-    table.AddTarget(std::move(target));
++    table.set_readonly(readonly);
++    if (!table.AddTarget(std::move(target))) return -1;
+ 
++    // The recovery read-only experiment gets exactly one creation attempt.
++    // Keep the existing retry limit for normal Android volume setup.
++    const int max_load_attempts = readonly ? 1 : TABLE_LOAD_RETRIES - 1;
+     int load_count = 1;
+-    while (load_count < TABLE_LOAD_RETRIES) {
++    if (readonly) SLOGI("adopted-ro: creating readonly dm mapping (single attempt)");
++    while (load_count <= max_load_attempts) {
+         if (dm.CreateDevice(label, table)) {
+             break;
+         }
+         load_count++;
+     }
+ 
+-    if (load_count >= TABLE_LOAD_RETRIES) {
++    if (load_count > max_load_attempts) {
+         SLOGE("Cannot load dm-crypt mapping table.\n");
+         return -1;
+     }
+diff --git a/fscrypt-common.h b/fscrypt-common.h
+index a88116d..5001f77 100755
+--- a/fscrypt-common.h
++++ b/fscrypt-common.h
+@@ -1,3 +1,5 @@
++#pragma once
++
+ #include <map>
+ #include <string>
+ 
+diff --git a/fscrypt_policy.cpp b/fscrypt_policy.cpp
+index 57dd544..d7d45d1 100755
+--- a/fscrypt_policy.cpp
++++ b/fscrypt_policy.cpp
+@@ -101,10 +101,18 @@ extern "C" bool fscrypt_policy_set_struct(const char *directory, const struct fs
+         PLOG(ERROR) << "Failed to open directory " << directory;
+         return false;
+     }
+-    if (ioctl(fd, FS_IOC_SET_ENCRYPTION_POLICY, fep)) {
+-        PLOG(ERROR) << "Failed to set encryption policy for " << directory;
+-        close(fd);
+-        return false;
++    if (android::vold::isFsKeyringSupported()) {
++        if (ioctl(fd, FS_IOC_SET_ENCRYPTION_POLICY, fep)) {
++            PLOG(ERROR) << "Failed to set encryption policy for " << directory;
++            close(fd);
++            return false;
++        }
++    } else {
++        if (ioctl(fd, FS_IOC_SET_ENCRYPTION_POLICY, fep)) {
++            PLOG(ERROR) << "Failed to set encryption policy for " << directory;
++            close(fd);
++            return false;
++        }
+     }
+     close(fd);
+     return true;
+@@ -127,17 +135,26 @@ extern "C" bool fscrypt_policy_get_struct(const char *directory, struct fscrypt_
+ #endif
+     struct fscrypt_get_policy_ex_arg ex_policy = {0};
+ 
+-    ex_policy.policy_size = sizeof(ex_policy.policy);
+-    if (ioctl(fd, FS_IOC_GET_ENCRYPTION_POLICY_EX, &ex_policy) != 0) {
+-        PLOG(ERROR) << "Failed to get encryption policy for " << directory;
+-        close(fd);
+-        return false;
+-    }
++    if (android::vold::isFsKeyringSupported()) {
++        ex_policy.policy_size = sizeof(ex_policy.policy);
++        if (ioctl(fd, FS_IOC_GET_ENCRYPTION_POLICY_EX, &ex_policy) != 0) {
++            PLOG(ERROR) << "Failed to get encryption policy for " << directory;
++            close(fd);
++            return false;
++        }
+ #ifdef USE_FSCRYPT_POLICY_V1
+         memcpy(fep, &ex_policy.policy.v1, sizeof(ex_policy.policy.v1));
+ #else
+         memcpy(fep, &ex_policy.policy.v2, sizeof(ex_policy.policy.v2));
+ #endif
++    } else {
++        if (ioctl(fd, FS_IOC_GET_ENCRYPTION_POLICY, &ex_policy.policy.v1) != 0) {
++            PLOG(ERROR) << "Failed to get encryption policy for " << directory;
++            close(fd);
++            return false;
++        }
++        memcpy(fep, &ex_policy.policy.v1, sizeof(ex_policy.policy.v1));
++    }
+     close(fd);
+     return true;
+ }

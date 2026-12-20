@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <remote name="github" fetch="https://github.com" />
+  <project path="device/balmuda/A101BM" name="glebn2/twrp_device_balmuda_A101BM" remote="github"
+           revision="148d181d1df8aa797ad9b2d9e6de32aab7f98def" />
+</manifest>

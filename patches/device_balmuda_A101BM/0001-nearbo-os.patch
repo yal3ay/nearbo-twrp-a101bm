@@ -1,0 +1,129 @@
+Subject: [PATCH] A101BM: Nearbo OS 24.0 (Android 17) support
+
+Base: https://github.com/glebn2/twrp_device_balmuda_A101BM @ 148d181d1df8aa797ad9b2d9e6de32aab7f98def
+twrp-14.1 port, Nearbo version/zh_CN, update_engine_sideload, boot on Android 17 and decrypt /data.
+
+diff --git a/prebuilt/SOURCE.txt b/prebuilt/SOURCE.txt
+new file mode 100644
+index 0000000..e03962a
+--- /dev/null
++++ b/prebuilt/SOURCE.txt
+@@ -0,0 +1,9 @@
++Nearbo OS TWRP prebuilts (checked 2026-11-15)
++kernel          sha256 c2cdeb76c608c0f1...  == ~/balmuda/device/balmuda/A101BM/prebuilt/kernel (ROM boot/recovery kernel)
++dtb/stock.dtb   sha256 42de6c3233925b19...  == ~/balmuda/device/balmuda/A101BM/prebuilt/dtb/stock.dtb
++dtbo.img        sha256 2d14e430994aa723...  == ~/balmuda/device/balmuda/A101BM/prebuilt/dtbo.img
++ROM boot/recovery header: v2, os_version 11.0.0, os_patch_level 2023-09; phone ro.vendor.build.security_patch 2023-09-01
++If the ROM kernel/dtb/dtbo change, copy them here again and update this file.
++c2cdeb76c608c0f109d21b8b951b4b768dd2df422f6f9dc7a29cd66dcb80ba84  prebuilt/kernel
++42de6c3233925b191dc71869814e9ea5ae4afb27f2b23caa1e928892c1235306  prebuilt/dtb/stock.dtb
++2d14e430994aa723a3837ad65ffa2dbf644210c780a740e998af9adfc873e2e1  prebuilt/dtbo.img
+diff --git a/recovery/root/system/bin/bootstrap/linker64 b/recovery/root/system/bin/bootstrap/linker64
+new file mode 120000
+index 0000000..0143a74
+--- /dev/null
++++ b/recovery/root/system/bin/bootstrap/linker64
+@@ -0,0 +1 @@
++../linker64
+\ No newline at end of file
+diff --git a/twrp_A101BM.mk b/twrp_A101BM.mk
+index 9ed9c11..16cf7cf 100644
+--- a/twrp_A101BM.mk
++++ b/twrp_A101BM.mk
+@@ -20,3 +20,6 @@ PRODUCT_MANUFACTURER := BALMUDA
+ PRODUCT_RELEASE_NAME := BALMUDA Phone
+ 
+ PRODUCT_GMS_CLIENTID_BASE := android-balmuda
++
++# Nearbo OS: A/B payload OTAs are installed from TWRP (like XZ2C)
++PRODUCT_PACKAGES += update_engine_sideload
+diff --git a/BoardConfig.mk b/BoardConfig.mk
+index 5d00ec6..3e97b65 100644
+--- a/BoardConfig.mk
++++ b/BoardConfig.mk
+@@ -6,6 +6,16 @@
+ # Boot image parameters match the stock recovery of firmware 1.280.
+ # Kernel, DTB and DTBO are stock prebuilts.
+ #
++# Nearbo OS (2026-11-15): ported from twrp-12.1 to the shared twrp-14.1 tree (~/twrp).
++# Kernel/DTB/DTBO are byte-identical to the Nearbo OS ROM (prebuilt/SOURCE.txt).
++# Header os_version/os_patch_level must equal what the phone's boot image REALLY carries
++# (2026-11-16: 17.0.0 / 2026-11 -- the OTA tooling restamps boot/recovery from the build props,
++# the 11.0.0 / 2023-09 in the ROM BoardConfig never reaches the phone). Lower: keymaster cannot
++# use the /data keys. Higher: the keys get upgraded and the system can no longer read /data.
++# Every monthly OTA moves the patch level, so TWRP has to be restamped with it.
++# VENDOR_SECURITY_PATCH stays 2023-09-01 (= ro.vendor.build.security_patch on the phone).
++# PLATFORM_SECURITY_PATCH must stay below every OTA's SPL (XZ2C r7: 2099 -> wipe_data_from_ota).
++#
+ 
+ DEVICE_PATH := device/balmuda/A101BM
+ 
+@@ -43,6 +53,9 @@ BOARD_KERNEL_IMAGE_NAME := Image
+ 
+ # Stock cmdline without buildvariant= (the build system appends it)
+ BOARD_KERNEL_CMDLINE := console=ttyMSM0,115200,n8 earlycon=msm_geni_serial,0x888000 androidboot.hardware=qcom androidboot.console=ttyMSM0 androidboot.memcg=1 lpm_levels.sleep_disabled=1 video=vfb:640x400,bpp=32,memsize=3072000 msm_rtb.filter=0x237 service_locator.enable=1 androidboot.usbcontroller=a600000.dwc3 swiotlb=2048 cgroup.memory=nokmem,nosocket loop.max_part=7
++# Recovery has its own cmdline on this device (separate recovery partition); without permissive
++# servicemanager/logd/keymaster cannot run (2026-11-16 first boot: Enforcing, no decryption).
++BOARD_KERNEL_CMDLINE += androidboot.selinux=permissive
+ 
+ BOARD_MKBOOTIMG_ARGS += --header_version $(BOARD_BOOT_HEADER_VERSION)
+ BOARD_MKBOOTIMG_ARGS += --pagesize $(BOARD_KERNEL_PAGESIZE)
+@@ -52,7 +65,7 @@ BOARD_MKBOOTIMG_ARGS += --tags_offset $(BOARD_KERNEL_TAGS_OFFSET)
+ BOARD_MKBOOTIMG_ARGS += --dtb_offset $(BOARD_DTB_OFFSET)
+ # Keymaster binds keys to the OS version / patch level of the boot image header.
+ # Keep the stock values so /data of the stock ROM can be decrypted.
+-BOARD_MKBOOTIMG_ARGS += --os_version 11.0.0 --os_patch_level 2023-09
++BOARD_MKBOOTIMG_ARGS += --os_version 17.0.0 --os_patch_level 2026-11
+ 
+ # Stock kernel, DTB, DTBO
+ TARGET_PREBUILT_KERNEL := $(DEVICE_PATH)/prebuilt/kernel
+@@ -125,6 +138,32 @@ RECOVERY_LIBRARY_SOURCE_FILES += \
+     $(TARGET_OUT_SHARED_LIBRARIES)/libion.so \
+     $(TARGET_OUT_SHARED_LIBRARIES)/libxml2.so
+ 
++# 2026-11-16 first boot on the phone: recovery/keystore libs that twrp-14.1 does not pull in
++# (the TWRP binary failed to link), hwservicemanager lives in system_ext on 14 (not copied),
++# servicemanager kept /system/bin/bootstrap/linker64 (not relinked). Same fixes as XZ2C.
++TARGET_RECOVERY_DEVICE_MODULES += \
++    hwservicemanager \
++    android.hardware.confirmationui-V1-ndk \
++    android.hardware.security.keymint-V3-ndk \
++    android.hardware.security.rkp-V3-ndk \
++    android.security.aaid_aidl-cpp \
++    android.system.keystore2-V4-ndk \
++    android.system.suspend-V1-ndk \
++    libfs_mgr_binder \
++    libsnapshot
++TW_RECOVERY_ADDITIONAL_RELINK_BINARY_FILES += \
++    $(TARGET_OUT_EXECUTABLES)/servicemanager \
++    $(TARGET_OUT_SYSTEM_EXT_EXECUTABLES)/hwservicemanager
++TW_RECOVERY_ADDITIONAL_RELINK_LIBRARY_FILES += \
++    $(TARGET_OUT_SHARED_LIBRARIES)/android.hardware.confirmationui-V1-ndk.so \
++    $(TARGET_OUT_SHARED_LIBRARIES)/android.hardware.security.keymint-V3-ndk.so \
++    $(TARGET_OUT_SHARED_LIBRARIES)/android.hardware.security.rkp-V3-ndk.so \
++    $(TARGET_OUT_SHARED_LIBRARIES)/android.security.aaid_aidl-cpp.so \
++    $(TARGET_OUT_SHARED_LIBRARIES)/android.system.keystore2-V4-ndk.so \
++    $(TARGET_OUT_SHARED_LIBRARIES)/android.system.suspend-V1-ndk.so \
++    $(TARGET_OUT_SHARED_LIBRARIES)/libfs_mgr_binder.so \
++    $(TARGET_OUT_SHARED_LIBRARIES)/libsnapshot.so
++
+ # TWRP
+ TW_THEME := portrait_hdpi
+ TW_FRAMERATE := 60
+@@ -132,13 +171,14 @@ TW_DEFAULT_BRIGHTNESS := 200
+ TW_BRIGHTNESS_PATH := "/sys/class/backlight/panel0-backlight/brightness"
+ TW_MAX_BRIGHTNESS := 255
+ TW_EXTRA_LANGUAGES := true
+-TW_DEFAULT_LANGUAGE := en
++TW_DEFAULT_LANGUAGE := zh_CN
++TW_DEFAULT_TIME_ZONE := TAIST-8;TAIDT
+ TW_USE_TOOLBOX := true
+ TW_INCLUDE_REPACKTOOLS := true
+ TW_INCLUDE_RESETPROP := true
+ TW_INCLUDE_LPDUMP := true
+ TW_INCLUDE_LPTOOLS := true
+-TW_DEVICE_VERSION := BALMUDA_Phone
++TW_DEVICE_VERSION := BALMUDA_Phone-nearbo-20261115
+ # Codename from the installed system (A101BM or X01A) so zip asserts pass on both models
+ TW_OVERRIDE_SYSTEM_PROPS := \
+     "ro.build.product=ro.product.system.device;ro.product.device=ro.product.system.device"
